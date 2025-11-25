@@ -1,0 +1,36 @@
+{
+  "name": "dom-grab",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Framework-agnostic element grabber for AI coding assistants",
+  "main": "dist/dom-grab.js",
+  "module": "dist/dom-grab.esm.js",
+  "browser": "dist/dom-grab.global.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "rollup -c",
+    "dev": "rollup -c -w"
+  },
+  "devDependencies": {
+    "@rollup/plugin-terser": "^0.4.4",
+    "@rollup/plugin-typescript": "^12.1.2",
+    "rollup": "^4.40.0",
+    "tslib": "^2.8.1",
+    "typescript": "^5.7.3"
+  },
+  "keywords": [
+    "dom",
+    "element",
+    "grab",
+    "inspector",
+    "devtools",
+    "ai",
+    "cursor",
+    "claude"
+  ],
+  "author": "",
+  "license": "MIT"
+}
