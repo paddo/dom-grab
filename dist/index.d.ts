@@ -3,6 +3,7 @@ export interface DomGrabOptions {
     showCrosshair?: boolean;
     maxHtmlLength?: number;
     includeStyles?: boolean;
+    keyHoldDuration?: number;
     onCopy?: (context: string) => void;
 }
 export interface DomGrabAPI {

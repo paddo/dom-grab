@@ -3,6 +3,7 @@ export interface DomGrabOptions {
   showCrosshair?: boolean;
   maxHtmlLength?: number;
   includeStyles?: boolean;
+  keyHoldDuration?: number;
   onCopy?: (context: string) => void;
 }
 
@@ -17,8 +18,182 @@ const DEFAULT_OPTIONS: Required<DomGrabOptions> = {
   showCrosshair: true,
   maxHtmlLength: 2000,
   includeStyles: true,
+  keyHoldDuration: 200,
   onCopy: () => {}
 };
+
+// Console error capture - shared across instances
+interface CapturedError {
+  message: string;
+  timestamp: number;
+}
+
+const recentErrors: CapturedError[] = [];
+const MAX_ERRORS = 10;
+const ERROR_TTL = 30000; // 30 seconds
+let patchCount = 0;
+let originalConsoleError: typeof console.error | null = null;
+
+function safeStringify(obj: unknown): string {
+  try {
+    return JSON.stringify(obj);
+  } catch {
+    return String(obj);
+  }
+}
+
+function onWindowError(e: ErrorEvent): void {
+  recentErrors.push({
+    message: `${e.message} at ${e.filename}:${e.lineno}:${e.colno}`,
+    timestamp: Date.now()
+  });
+  if (recentErrors.length > MAX_ERRORS) recentErrors.shift();
+}
+
+function patchErrorCapture(): void {
+  patchCount++;
+  if (patchCount > 1) return; // Already patched
+
+  originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    recentErrors.push({
+      message: args.map(a => typeof a === 'object' ? safeStringify(a) : String(a)).join(' '),
+      timestamp: Date.now()
+    });
+    if (recentErrors.length > MAX_ERRORS) recentErrors.shift();
+    originalConsoleError!.apply(console, args);
+  };
+
+  window.addEventListener('error', onWindowError);
+}
+
+function unpatchErrorCapture(): void {
+  patchCount--;
+  if (patchCount > 0) return;
+
+  if (originalConsoleError) {
+    console.error = originalConsoleError;
+    originalConsoleError = null;
+  }
+  window.removeEventListener('error', onWindowError);
+}
+
+function getRecentErrors(): string[] {
+  const now = Date.now();
+  return recentErrors
+    .filter(e => now - e.timestamp < ERROR_TTL)
+    .map(e => e.message);
+}
+
+const MAX_FIBER_DEPTH = 20;
+
+function getFrameworkComponent(el: Element): string | null {
+  const elAny = el as unknown as Record<string, unknown>;
+
+  // React - check for fiber
+  const fiberKey = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+  if (fiberKey) {
+    const fiber = elAny[fiberKey] as Record<string, unknown> | undefined;
+    if (fiber) {
+      let current = fiber;
+      let depth = 0;
+      while (current && depth < MAX_FIBER_DEPTH) {
+        const type = current.type as Record<string, unknown> | string | undefined;
+        if (type && typeof type === 'function') {
+          const name = (type as { displayName?: string; name?: string }).displayName || (type as { name?: string }).name;
+          if (name && !name.startsWith('_')) return `React: <${name}>`;
+        }
+        if (type && typeof type === 'object' && (type as Record<string, unknown>).$$typeof) {
+          const innerType = (type as { type?: { displayName?: string; name?: string } }).type;
+          if (innerType) {
+            const name = innerType.displayName || innerType.name;
+            if (name) return `React: <${name}>`;
+          }
+        }
+        current = current.return as Record<string, unknown>;
+        depth++;
+      }
+    }
+  }
+
+  // Vue 3
+  const vueInstance = elAny.__vueParentComponent as Record<string, unknown> | undefined;
+  if (vueInstance) {
+    const type = vueInstance.type as { name?: string; __name?: string } | undefined;
+    const name = type?.name || type?.__name;
+    if (name) return `Vue: <${name}>`;
+  }
+
+  // Vue 2
+  const vue2 = elAny.__vue__ as Record<string, unknown> | undefined;
+  if (vue2) {
+    const opts = vue2.$options as { name?: string; _componentTag?: string } | undefined;
+    const name = opts?.name || opts?._componentTag;
+    if (name) return `Vue: <${name}>`;
+  }
+
+  // Angular
+  const ngKey = Object.keys(el).find(k => k.startsWith('__ng'));
+  if (ngKey) {
+    const ng = elAny[ngKey];
+    if (ng && typeof ng === 'object') {
+      const ctor = (ng as Record<string, unknown>).constructor as { name?: string } | undefined;
+      if (ctor?.name && ctor.name !== 'Object') return `Angular: ${ctor.name}`;
+    }
+  }
+
+  // Svelte
+  const svelteKey = Object.keys(el).find(k => k.startsWith('__svelte'));
+  if (svelteKey) return 'Svelte component';
+
+  return null;
+}
+
+function getAccessibility(el: Element): string {
+  const lines: string[] = [];
+
+  const role = el.getAttribute('role');
+  if (role) lines.push(`role: ${role}`);
+
+  const ariaAttrs = Array.from(el.attributes)
+    .filter(a => a.name.startsWith('aria-'))
+    .map(a => `${a.name}: ${a.value}`);
+  lines.push(...ariaAttrs);
+
+  const tabIndex = el.getAttribute('tabindex');
+  if (tabIndex) lines.push(`tabindex: ${tabIndex}`);
+
+  if (el.tagName === 'IMG') {
+    const alt = el.getAttribute('alt');
+    lines.push(alt ? `alt: "${alt}"` : 'alt: MISSING');
+  }
+
+  if (el.tagName === 'A') {
+    const href = el.getAttribute('href');
+    if (href) lines.push(`href: ${href}`);
+  }
+
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+    const name = el.getAttribute('name');
+    const type = el.getAttribute('type');
+    if (name) lines.push(`name: ${name}`);
+    if (type) lines.push(`type: ${type}`);
+
+    // Check for associated label
+    const id = el.id;
+    if (id) {
+      const labels = document.getElementsByTagName('label');
+      for (const lbl of labels) {
+        if (lbl.htmlFor === id) {
+          lines.push(`label: "${lbl.textContent?.trim()}"`);
+          break;
+        }
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
 
 function hslToRgb(h: number, s: number, l: number): string {
   const c = (1 - Math.abs(2 * l - 1)) * s;
@@ -45,6 +220,8 @@ export function init(userOptions: DomGrabOptions = {}): DomGrabAPI {
   let mouseX = 0, mouseY = 0;
   let targetX = 0, targetY = 0;
   let animationId: number | null = null;
+  let holdTimerId: number | null = null;
+  let holdingKeys = false;
 
   // Shadow DOM container
   const host = document.createElement('dom-grab-root');
@@ -56,7 +233,13 @@ export function init(userOptions: DomGrabOptions = {}): DomGrabAPI {
   const canvas = document.createElement('canvas');
   canvas.style.cssText = 'position: fixed; inset: 0; pointer-events: none;';
   shadow.appendChild(canvas);
-  const ctx = canvas.getContext('2d')!;
+  const maybeCtx = canvas.getContext('2d');
+  if (!maybeCtx) {
+    console.warn('dom-grab: Canvas 2D context unavailable');
+    host.remove();
+    return { activate: () => {}, deactivate: () => {}, destroy: () => {} };
+  }
+  const ctx = maybeCtx;
 
   // Element highlight overlay
   const overlay = document.createElement('div');
@@ -127,9 +310,11 @@ export function init(userOptions: DomGrabOptions = {}): DomGrabAPI {
     const computed = window.getComputedStyle(el);
     const keys = ['display', 'position', 'width', 'height', 'padding', 'margin',
                   'flex', 'grid', 'background', 'color', 'font-size', 'z-index'];
+    const skipValues = ['', 'none', '0px', 'auto', 'normal', 'static', 'visible', 'baseline', 'stretch'];
     return keys
-      .map(k => `${k}: ${computed.getPropertyValue(k)}`)
-      .filter(s => !s.endsWith(': ') && !s.endsWith(': none') && !s.endsWith(': 0px'))
+      .map(k => ({ key: k, value: computed.getPropertyValue(k) }))
+      .filter(({ value }) => value && !skipValues.includes(value))
+      .map(({ key, value }) => `${key}: ${value}`)
       .join('\n');
   }
 
@@ -137,20 +322,45 @@ export function init(userOptions: DomGrabOptions = {}): DomGrabAPI {
     const selector = getSelector(el);
     const path = getDomPath(el);
     const attrs = getAttributes(el);
+    const framework = getFrameworkComponent(el);
+    const a11y = getAccessibility(el);
+    const errors = getRecentErrors();
+
     let html = el.outerHTML;
     if (html.length > options.maxHtmlLength) {
       html = html.slice(0, options.maxHtmlLength) + '\n<!-- truncated -->';
     }
 
     let output = `<selected_element>
+## Page
+${window.location.href}
+
 ## Element
-${selector}
+${selector}`;
+
+    if (framework) {
+      output += `
+
+## Framework Component
+${framework}`;
+    }
+
+    output += `
 
 ## DOM Path
 ${path}
 
 ## Attributes
-${attrs}
+${attrs}`;
+
+    if (a11y) {
+      output += `
+
+## Accessibility
+${a11y}`;
+    }
+
+    output += `
 
 ## HTML
 \`\`\`html
@@ -162,6 +372,13 @@ ${html}
 
 ## Key Styles
 ${getKeyStyles(el)}`;
+    }
+
+    if (errors.length > 0) {
+      output += `
+
+## Recent Console Errors
+${errors.map(e => `- ${e}`).join('\n')}`;
     }
 
     output += '\n</selected_element>';
@@ -262,24 +479,61 @@ ${getKeyStyles(el)}`;
     e.stopImmediatePropagation();
 
     const context = formatContext(hoveredEl);
-    navigator.clipboard.writeText(context).then(() => {
-      showCopiedFeedback();
-      options.onCopy(context);
-    });
+    navigator.clipboard.writeText(context)
+      .then(() => {
+        feedback.textContent = 'Copied!';
+        showCopiedFeedback();
+        options.onCopy(context);
+      })
+      .catch(() => {
+        feedback.textContent = 'Copy failed';
+        showCopiedFeedback();
+      });
 
     deactivate();
   }
 
+  function clearHoldTimer() {
+    if (holdTimerId !== null) {
+      clearTimeout(holdTimerId);
+      holdTimerId = null;
+    }
+    holdingKeys = false;
+  }
+
   function onKeyDown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.code === 'KeyC' && !active) {
-      activate();
+    // Escape to cancel
+    if (active && e.code === 'Escape') {
+      deactivate();
+      return;
+    }
+
+    // Cmd+C / Ctrl+C - start hold timer
+    if ((e.metaKey || e.ctrlKey) && e.code === 'KeyC' && !active && !holdingKeys) {
+      holdingKeys = true;
+      holdTimerId = window.setTimeout(() => {
+        // Held long enough - activate and prevent native copy
+        holdTimerId = null;
+        activate();
+      }, options.keyHoldDuration);
     }
   }
 
   function onKeyUp(e: KeyboardEvent) {
-    if (active && (e.code === 'KeyC' || e.code === 'MetaLeft' || e.code === 'MetaRight' ||
-        e.code === 'ControlLeft' || e.code === 'ControlRight')) {
-      deactivate();
+    // If releasing C or modifier before timer fires, allow native copy
+    if (e.code === 'KeyC' || e.code === 'MetaLeft' || e.code === 'MetaRight' ||
+        e.code === 'ControlLeft' || e.code === 'ControlRight') {
+      clearHoldTimer();
+      if (active) {
+        deactivate();
+      }
+    }
+  }
+
+  function onCopyEvent(e: ClipboardEvent) {
+    // Prevent native copy when hold timer is pending or already activated
+    if (active || holdTimerId !== null) {
+      e.preventDefault();
     }
   }
 
@@ -308,19 +562,26 @@ ${getKeyStyles(el)}`;
 
   function destroy() {
     deactivate();
+    clearHoldTimer();
     document.removeEventListener('keydown', onKeyDown, true);
     document.removeEventListener('keyup', onKeyUp, true);
     document.removeEventListener('mousemove', onMouseMove, true);
     document.removeEventListener('click', onClick, true);
+    document.removeEventListener('copy', onCopyEvent, true);
     window.removeEventListener('resize', resizeCanvas);
+    unpatchErrorCapture();
     host.remove();
   }
+
+  // Setup error capturing
+  patchErrorCapture();
 
   // Event listeners
   document.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('keyup', onKeyUp, true);
   document.addEventListener('mousemove', onMouseMove, true);
   document.addEventListener('click', onClick, true);
+  document.addEventListener('copy', onCopyEvent, true);
   window.addEventListener('resize', resizeCanvas);
 
   resizeCanvas();
@@ -329,11 +590,12 @@ ${getKeyStyles(el)}`;
   return { activate, deactivate, destroy };
 }
 
-// Auto-init when loaded via script tag
-if (typeof window !== 'undefined') {
+// Auto-init when loaded via script tag (IIFE build only, not ES modules)
+// For ES modules, document.currentScript is null - users should call init() explicitly
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   const script = document.currentScript as HTMLScriptElement | null;
-  const autoInit = script?.dataset.enabled !== 'false';
-  if (autoInit) {
+  // Only auto-init for script tags (IIFE), not ES modules
+  if (script && script.dataset.enabled !== 'false') {
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => init());
     } else {

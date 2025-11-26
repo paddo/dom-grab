@@ -31,6 +31,14 @@
     "cursor",
     "claude"
   ],
-  "author": "",
+  "author": "Paddo",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/paddo/dom-grab.git"
+  },
+  "homepage": "https://github.com/paddo/dom-grab",
+  "bugs": {
+    "url": "https://github.com/paddo/dom-grab/issues"
+  },
   "license": "MIT"
 }
